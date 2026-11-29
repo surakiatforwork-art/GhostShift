@@ -87,7 +87,7 @@ class MainViewModel(
 
     private val _now = MutableStateFlow(System.currentTimeMillis())
     private val isExportingNext = MutableStateFlow(false)
-    private val importMutex = Mutex()
+    private val importMutex = repo.mutationMutex
     private val shiftMutex = Mutex()
     private var focusSequence = 0L
     private val _pendingFocus = MutableStateFlow<PendingFocusRequest?>(null)
@@ -374,27 +374,27 @@ class MainViewModel(
 
     fun deletePendingPhoto(photoId: Long) {
         viewModelScope.launch {
-            repo.deletePendingPhotoAndShift(photoId)
+            importMutex.withLock { repo.deletePendingPhotoAndShift(photoId) }
         }
     }
 
-    fun deletePendingPair(index: Int) {
+    fun deletePendingPair(index: Int, expectedIds: Set<Long>) {
         viewModelScope.launch {
-            repo.deletePendingPairAndShift(index)
+            importMutex.withLock { repo.deletePendingPairAndShift(index, expectedIds) }
         }
     }
 
     fun reorderPending(photoIdsInOrder: List<Long>) {
         if (photoIdsInOrder.isEmpty()) return
         viewModelScope.launch {
-            repo.reorderPendingByIds(photoIdsInOrder)
+            importMutex.withLock { repo.reorderPendingByIds(photoIdsInOrder) }
         }
     }
 
     fun reorderCompletePendingPairs(pairIdsInOrder: List<Long>) {
         if (pairIdsInOrder.isEmpty()) return
         viewModelScope.launch {
-            repo.reorderCompletePendingPairs(pairIdsInOrder)
+            importMutex.withLock { repo.reorderCompletePendingPairs(pairIdsInOrder) }
         }
     }
 
@@ -411,17 +411,17 @@ class MainViewModel(
         }
     }
 
-    fun swapPair(index: Int) {
-        viewModelScope.launch { repo.swapPairContents(index) }
+    fun swapPair(index: Int, expectedIds: Set<Long>) {
+        viewModelScope.launch { importMutex.withLock { repo.swapPairContents(index, expectedIds) } }
     }
 
-    fun savePairRemark(index: Int, remark: String) {
-        viewModelScope.launch { repo.savePairRemark(index, remark) }
+    fun savePairRemark(index: Int, remark: String, expectedIds: Set<Long>) {
+        viewModelScope.launch { importMutex.withLock { repo.savePairRemark(index, remark, expectedIds) } }
     }
 
     fun exportPhoto(photo: PhotoEntity) {
         viewModelScope.launch {
-            repo.exportPhoto(photo)
+            importMutex.withLock { repo.getById(photo.id)?.let { repo.exportPhoto(it) } }
         }
     }
 
@@ -443,12 +443,14 @@ class MainViewModel(
             var saved = false
             try {
                 shiftMutex.withLock {
-                    val next = repo.allPhotosNowSorted().firstOrNull { !it.downloaded }
-                    if (next == null || next.id != expectedId || next.filePath.isBlank() ||
-                        (next.kind.name == "IN" && !confirmedIn)) return@withLock
-                    saved = repo.exportPhoto(next)
-                    if (saved) {
-                        prefs.recordSuccessfulNext(System.currentTimeMillis(), next.tag.equals("IN-1", ignoreCase = true))
+                    importMutex.withLock photoLock@ {
+                        val next = repo.allPhotosNowSorted().firstOrNull { !it.downloaded }
+                        if (next == null || next.id != expectedId || next.filePath.isBlank() ||
+                            (next.kind.name == "IN" && !confirmedIn)) return@photoLock
+                        saved = repo.exportPhoto(next)
+                        if (saved) {
+                            prefs.recordSuccessfulNext(System.currentTimeMillis(), next.tag.equals("IN-1", ignoreCase = true))
+                        }
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -522,7 +524,7 @@ class MainViewModel(
      * If you don't have this helper in repo, replace with: repo.allPhotos.first().sortedBySlot()
      */
     private suspend fun PhotoRepository.allPhotosNowSorted(): List<PhotoEntity> {
-        return this.allPhotos.first().sortedBySlot()
+        return this.currentPhotos().sortedBySlot()
     }
 }
 

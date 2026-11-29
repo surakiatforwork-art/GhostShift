@@ -94,6 +94,7 @@ private data class NextThumbnailBounds(val id: Long, val top: Float, val bottom:
 
 private data class PhotoPair(val index: Int, val inPhoto: PhotoEntity?, val outPhoto: PhotoEntity?) {
     val stableId: Long get() = inPhoto?.id ?: outPhoto?.id ?: index.toLong()
+    val photoIds: Set<Long> get() = listOfNotNull(inPhoto?.id, outPhoto?.id).toSet()
     val remark: String? get() = inPhoto?.remark?.takeIf { it.isNotBlank() } ?: outPhoto?.remark?.takeIf { it.isNotBlank() }
     val fullyDownloaded: Boolean get() = inPhoto?.downloadedAt != null && outPhoto?.downloadedAt != null
     val isReorderable: Boolean get() = !inPhoto?.filePath.isNullOrBlank() && !outPhoto?.filePath.isNullOrBlank() &&
@@ -355,7 +356,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
 
     // Internal Camera Output
     fun getOutputDirectory(context: Context): File {
-        return File(context.cacheDir, "capture_temp").apply { check(isDirectory || mkdirs()) }
+        return File(context.filesDir, "capture_temp").apply { check(isDirectory || mkdirs()) }
     }
 
     // Handlers
@@ -693,7 +694,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
             title = "แก้ไขภาพ",
             pair = pair,
             allowDownloaded = false,
-            onRemarkSaved = { remark -> viewModel.savePairRemark(pair.index, remark) },
+            onRemarkSaved = { remark -> viewModel.savePairRemark(pair.index, remark, pair.photoIds) },
             onDismiss = { editChoicePair = null },
             onSelected = { photo ->
                 editChoicePair = null
@@ -878,7 +879,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
                     onNextThumbnailBounds = measureNext,
                     onEdit = if (reorderMode) null else { { editChoicePair = pair } },
                     onDelete = if (reorderMode) null else { { deleteChoicePair = pair } },
-                    onSwap = if (reorderMode) null else { { viewModel.swapPair(pair.index) } },
+                    onSwap = if (reorderMode) null else { { viewModel.swapPair(pair.index, pair.photoIds) } },
                     reorderMode = false,
                     neutralColor = reorderMode || holdNeutralColors,
                     cardElevation = if (isDragged) 16.dp else if (draggedPairId != null) 6.dp else 2.dp,
@@ -988,7 +989,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
                 GhostDialogButton(
                     onClick = {
                         confirmDeletePendingPair = null
-                        viewModel.deletePendingPair(pair.index)
+                        viewModel.deletePendingPair(pair.index, pair.photoIds)
                     }, tone = UtilityTone.Coral
                 ) { Text("ลบทั้งคู่") }
             },

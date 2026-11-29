@@ -26,6 +26,12 @@ interface PhotosDao {
     @Upsert
     suspend fun upsertPair(photos: List<PhotoEntity>)
 
+    @androidx.room.Transaction
+    suspend fun deleteAndResequence(deleted: List<PhotoEntity>, updated: List<PhotoEntity>) {
+        deleted.forEach { delete(it) }
+        if (updated.isNotEmpty()) upsertPair(updated)
+    }
+
     @Delete
     suspend fun delete(photo: PhotoEntity)
 

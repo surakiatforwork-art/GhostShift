@@ -50,7 +50,25 @@ class PhotoRepository(
     val pendingPhotos: Flow<List<PhotoEntity>> = dao.getPendingSorted()
     val downloadedPhotos: Flow<List<PhotoEntity>> = dao.getDownloadedSorted()
 
+    // Shared across ViewModels using the application repository.
+    internal val mutationMutex = kotlinx.coroutines.sync.Mutex()
     suspend fun getById(id: Long): PhotoEntity? = dao.getById(id)
+    suspend fun currentPhotos(): List<PhotoEntity> = dao.getAllSortedByIdxOnce()
+
+    private suspend fun deleteUnreferenced(path: String) {
+        if (path.isBlank()) return
+        val candidate = File(path)
+        if (!PhotoFileSafety.isOwnedPhoto(context.filesDir, candidate)) return
+        val referenced = try {
+            dao.getAllSortedByIdxOnce().any {
+                it.filePath.isNotBlank() && runCatching { File(it.filePath).canonicalFile == candidate.canonicalFile }.getOrDefault(true)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Skip cleanup: cannot check references", e)
+            true
+        }
+        if (!referenced && !candidate.delete() && candidate.exists()) Log.w(TAG, "Photo cleanup failed")
+    }
 
     suspend fun reservePair(remark: String): Long? {
         val index = (dao.getAllSortedByIdxOnce().maxOfOrNull { it.idx } ?: 0) + 1
@@ -63,9 +81,11 @@ class PhotoRepository(
         return dao.getAllSortedByIdxOnce().firstOrNull { it.idx == index && it.kind == Kind.IN }?.id
     }
 
-    suspend fun savePairRemark(index: Int, remark: String) {
+    suspend fun savePairRemark(index: Int, remark: String, expectedIds: Set<Long>? = null) {
         val normalized = remark.trim().take(120).ifBlank { null }
         withContext(Dispatchers.IO) {
+            if (expectedIds != null && dao.getAllSortedByIdxOnce().filter { it.idx == index }.map { it.id }.toSet() != expectedIds)
+                return@withContext
             dao.updatePairRemark(index, normalized)
         }
     }
@@ -84,12 +104,13 @@ class PhotoRepository(
         return processAndSave(uri, photo.tag, replaceId = id, mirrorHorizontally = mirrorHorizontally)
     }
 
-    /** Camera-owned cache file; gallery/share imports keep their existing behavior. */
+    /** Camera-owned private source; keep it until the database commit succeeds. */
     suspend fun saveCapturedPhoto(source: File, tag: String, replaceId: Long? = null): Long? =
-        withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
             val start = System.nanoTime()
-            val cache = File(context.cacheDir, "capture_temp").canonicalFile
-            require(source.canonicalFile.parentFile == cache && source.isFile)
+            val roots = listOf(File(context.filesDir, "capture_temp"), File(context.cacheDir, "capture_temp"))
+                .map { it.canonicalFile }
+            require(source.canonicalFile.parentFile in roots && source.isFile)
             val old = replaceId?.let { dao.getById(it) }
             if (replaceId != null && old == null) return@withContext null
             val (kind, idx) = tag.parseTag() ?: error("Invalid capture slot")
@@ -112,7 +133,7 @@ class PhotoRepository(
                 val id = try { val inserted = dao.upsert(entity); old?.id ?: inserted.takeIf { it > 0 } }
                     catch (e: Exception) { file.delete(); throw e }
                 if (id != null) {
-                    old?.filePath?.takeIf { it.isNotBlank() && it != file.absolutePath }?.let { File(it).delete() }
+                    old?.filePath?.takeIf { it.isNotBlank() && it != file.absolutePath }?.let { deleteUnreferenced(it) }
                     source.delete()
                 }
                 Log.i("PhantomCameraCore", "ghost saved engine=${result.engine} dbMs=${(System.nanoTime()-dbStart)/1_000_000} repositoryMs=${(System.nanoTime()-start)/1_000_000}")
@@ -133,45 +154,31 @@ class PhotoRepository(
             
             // Decode & Resize
             val (bitmap, width, height) = decodeAndResize(uri, mirrorHorizontally)
-            val file = File(context.filesDir, "p_${System.currentTimeMillis()}.jpg")
-            
-            FileOutputStream(file).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-            }
-            bitmap.recycle()
+            val file = try { createCaptureOutput(context.filesDir) }
+                catch (e: Exception) { bitmap.recycle(); throw e }
+            try {
+                FileOutputStream(file).use { out ->
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) { "JPEG encode failed" }
+                }
+            } catch (e: Exception) {
+                file.delete()
+                throw e
+            } finally { bitmap.recycle() }
 
-            if (replaceId != null) {
-                // Replace: Delete old file? Or keep logic simple. Ideally delete old file.
-                val old = dao.getById(replaceId)
-                old?.let {
-                    try { File(it.filePath).delete() } catch (e: Exception) { e.printStackTrace() }
-                    
-                    val updated = it.copy(
-                        filePath = file.absolutePath,
-                        width = width,
-                        height = height,
-                        editedAt = System.currentTimeMillis(),
-                        remark = normalizedRemark ?: it.remark
-                    )
-                    dao.upsert(updated) // Update
-                    it.id
-                } ?: run { file.delete(); null }
-            } else {
-                // Add
-                val entity = PhotoEntity(
-                    tag = tag,
-                    kind = kind,
-                    idx = idx,
-                    createdAt = System.currentTimeMillis(),
-                    downloaded = false,
-                    downloadedAt = null,
-                    editedAt = null,
-                    filePath = file.absolutePath,
-                    width = width,
-                    height = height,
-                    remark = normalizedRemark
-                )
-                dao.upsert(entity)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val old = replaceId?.let { dao.getById(it) }
+                if (replaceId != null && old == null) {
+                    file.delete()
+                    return@withContext null
+                }
+                val entity = old?.copy(filePath = file.absolutePath, width = width, height = height,
+                    editedAt = System.currentTimeMillis(), remark = normalizedRemark ?: old.remark)
+                    ?: PhotoEntity(tag = tag, kind = kind, idx = idx, createdAt = System.currentTimeMillis(),
+                        downloaded = false, downloadedAt = null, editedAt = null, filePath = file.absolutePath,
+                        width = width, height = height, remark = normalizedRemark)
+                val inserted = try { dao.upsert(entity) } catch (e: Exception) { file.delete(); throw e }
+                old?.let { deleteUnreferenced(it.filePath) }
+                old?.id ?: inserted
             }
         }
     }
@@ -348,8 +355,10 @@ class PhotoRepository(
     
     suspend fun deletePhoto(photo: PhotoEntity) {
         withContext(Dispatchers.IO) {
-            try { File(photo.filePath).delete() } catch (_: Exception) {}
-            dao.delete(photo)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                dao.delete(photo)
+                deleteUnreferenced(photo.filePath)
+            }
         }
     }
 
@@ -358,12 +367,12 @@ class PhotoRepository(
             val target = dao.getById(photoId) ?: return@withContext false
             if (target.downloadedAt != null) return@withContext false
 
-            try { File(target.filePath).delete() } catch (_: Exception) {}
-            dao.delete(target)
-
-            val allAfterDelete = dao.getAllSortedByIdxOnce().sortedBySlot()
-            val pendingAfterDelete = allAfterDelete.filter { it.downloadedAt == null }
-            resequencePendingList(allAfterDelete, pendingAfterDelete)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val remaining = dao.getAllSortedByIdxOnce().filterNot { it.id == target.id }.sortedBySlot()
+                val pending = remaining.filter { it.downloadedAt == null }
+                dao.deleteAndResequence(listOf(target), resequenced(remaining, pending))
+                deleteUnreferenced(target.filePath)
+            }
             true
         }
     }
@@ -396,20 +405,20 @@ class PhotoRepository(
         }
     }
 
-    suspend fun deletePendingPairAndShift(index: Int): Boolean {
+    suspend fun deletePendingPairAndShift(index: Int, expectedIds: Set<Long>? = null): Boolean {
         return withContext(Dispatchers.IO) {
             val allBeforeDelete = dao.getAllSortedByIdxOnce().sortedBySlot()
             val pair = allBeforeDelete.filter { it.idx == index }
+            if (expectedIds != null && pair.map { it.id }.toSet() != expectedIds) return@withContext false
             if (pair.size != 2 || pair.any { it.downloadedAt != null }) return@withContext false
 
-            pair.forEach { photo ->
-                try { File(photo.filePath).delete() } catch (_: Exception) {}
-                dao.delete(photo)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val ids = pair.map { it.id }.toSet()
+                val remaining = allBeforeDelete.filterNot { it.id in ids }
+                val pending = remaining.filter { it.downloadedAt == null }
+                dao.deleteAndResequence(pair, resequenced(remaining, pending))
+                pair.forEach { deleteUnreferenced(it.filePath) }
             }
-
-            val allAfterDelete = dao.getAllSortedByIdxOnce().sortedBySlot()
-            val pendingAfterDelete = allAfterDelete.filter { it.downloadedAt == null }
-            resequencePendingList(allAfterDelete, pendingAfterDelete)
             true
         }
     }
@@ -445,32 +454,38 @@ class PhotoRepository(
 
             val slots = reorderablePairs.map { it.first }
             val now = System.currentTimeMillis()
-            slots.zip(reordered).forEach { (slot, pair) ->
-                dao.upsert(pair.second.copy(idx = slot, tag = "IN-$slot", editedAt = now))
-                dao.upsert(pair.third.copy(idx = slot, tag = "OUT-$slot", editedAt = now))
-            }
+            dao.upsertPair(slots.zip(reordered).flatMap { (slot, pair) ->
+                listOf(pair.second.copy(idx = slot, tag = "IN-$slot", editedAt = now),
+                    pair.third.copy(idx = slot, tag = "OUT-$slot", editedAt = now))
+            })
             true
         }
     }
 
-    suspend fun swapPairContents(index: Int): Boolean = withContext(Dispatchers.IO) {
+    suspend fun swapPairContents(index: Int, expectedIds: Set<Long>? = null): Boolean = withContext(Dispatchers.IO) {
         val all = dao.getAllSortedByIdxOnce()
         val inPhoto = all.firstOrNull { it.idx == index && it.kind == Kind.IN } ?: return@withContext false
         val outPhoto = all.firstOrNull { it.idx == index && it.kind == Kind.OUT } ?: return@withContext false
+        if (expectedIds != null && setOf(inPhoto.id, outPhoto.id) != expectedIds) return@withContext false
         if (inPhoto.downloadedAt != null || outPhoto.downloadedAt != null) return@withContext false
         val now = System.currentTimeMillis()
-        dao.upsert(inPhoto.copy(filePath = outPhoto.filePath, width = outPhoto.width, height = outPhoto.height, mime = outPhoto.mime, editedAt = now))
-        dao.upsert(outPhoto.copy(filePath = inPhoto.filePath, width = inPhoto.width, height = inPhoto.height, mime = inPhoto.mime, editedAt = now))
+        dao.upsertPair(listOf(
+            inPhoto.copy(filePath = outPhoto.filePath, width = outPhoto.width, height = outPhoto.height, mime = outPhoto.mime, editedAt = now),
+            outPhoto.copy(filePath = inPhoto.filePath, width = inPhoto.width, height = inPhoto.height, mime = inPhoto.mime, editedAt = now)
+        ))
         true
     }
     
     suspend fun deleteAll() {
-        withContext(Dispatchers.IO) {
-            // Delete all files logic?
-            // Need to iterate first or just clear DB and let files accumulate (bad).
-            // Better: getAll, delete files, clear DB.
-            // For now just dao.deleteAll() to keep simple, but TODO clean up files.
+        withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+            // Called under mutationMutex. Clear records first; never delete live references.
             dao.deleteAll()
+            val remaining = dao.getAllSortedByIdxOnce()
+            if (remaining.isEmpty()) {
+                context.filesDir.listFiles()?.filter { PhotoFileSafety.isOwnedPhoto(context.filesDir, it) }
+                    ?.forEach { if (!it.delete() && it.exists()) Log.w(TAG, "Photo cleanup failed") }
+            }
+            // Do not touch MediaStore exports, gallery originals, settings, or failed capture sources.
         }
     }
 
@@ -492,15 +507,18 @@ class PhotoRepository(
     }
 
     private suspend fun resequencePendingList(allSorted: List<PhotoEntity>, pendingOrdered: List<PhotoEntity>) {
-        if (pendingOrdered.isEmpty()) return
+        val updated = resequenced(allSorted, pendingOrdered)
+        if (updated.isNotEmpty()) dao.upsertPair(updated)
+    }
 
+    private fun resequenced(allSorted: List<PhotoEntity>, pendingOrdered: List<PhotoEntity>): List<PhotoEntity> {
         var nextTag = nextPendingStartTag(allSorted)
+        val updated = mutableListOf<PhotoEntity>()
         for (photo in pendingOrdered) {
-            val parsed = nextTag.parseTag() ?: break
-            val (kind, idx) = parsed
-            val updated = photo.copy(tag = nextTag, kind = kind, idx = idx)
-            dao.upsert(updated)
+            val (kind, idx) = nextTag.parseTag() ?: break
+            updated.add(photo.copy(tag = nextTag, kind = kind, idx = idx))
             nextTag = SlotManager.nextTagInSequence(nextTag) ?: break
         }
+        return updated
     }
 }
