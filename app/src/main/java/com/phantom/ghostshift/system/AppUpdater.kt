@@ -1,19 +1,12 @@
 package com.phantom.ghostshift.system
 
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONArray
-import java.io.File
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
-import java.security.MessageDigest
 
 data class AppRelease(val version: String, val url: String, val size: Long, val digest: String?)
 
@@ -47,11 +40,15 @@ object AppUpdater {
         readTimeout = 30000
         setRequestProperty("User-Agent", "GhostShift-Updater")
     }
+    private fun eligible(json: JSONObject, includeBeta: Boolean): Boolean {
+        val tag = json.optString("tag_name")
+        return !json.optBoolean("draft") && (includeBeta || !json.optBoolean("prerelease")) &&
+            pattern.matchEntire(tag) != null && json.optBoolean("prerelease") == tag.contains("-beta.")
+    }
     private fun parse(json: JSONObject, installed: String, includeBeta: Boolean): AppRelease? {
+        require(eligible(json, includeBeta)) { "Release ไม่ตรงกับช่องทางอัปเดต" }
         val tag = json.getString("tag_name")
-        if (json.optBoolean("draft") || (!includeBeta && json.optBoolean("prerelease")) ||
-            pattern.matchEntire(tag) == null || json.optBoolean("prerelease") != tag.contains("-beta.") ||
-            !isNewer(tag, installed)) return null
+        if (!isNewer(tag, installed)) return null
         val assets = json.getJSONArray("assets")
         val asset = (0 until assets.length()).map { assets.getJSONObject(it) }.firstOrNull { it.optString("name") == "app-release.apk" }
             ?: error("ไม่พบไฟล์ APK สำหรับอัปเดต")
@@ -74,87 +71,13 @@ object AppUpdater {
             if (!includeBeta) parse(JSONObject(body), installed, false)
             else {
                 val list = JSONArray(body)
-                (0 until list.length()).mapNotNull { i -> runCatching { parse(list.getJSONObject(i), installed, true) }.getOrNull() }
-                    .maxWithOrNull(Comparator { a,b -> compareVersions(a.version,b.version) })
+                val newest = (0 until list.length()).map { list.getJSONObject(it) }
+                    .filter { eligible(it, true) }
+                    .maxWithOrNull(Comparator { a,b -> compareVersions(a.getString("tag_name"),b.getString("tag_name")) })
+                    ?: error("ไม่พบ Release ที่รองรับ")
+                parse(newest, installed, true)
             }
         } finally { conn.disconnect() }
     }
 
-    private fun directory(context: Context) = File(context.cacheDir, "updates").apply { check(isDirectory || mkdirs()) }
-    suspend fun discard(context: Context, file: File?) = withContext(Dispatchers.IO) {
-        if (file != null && file.canonicalFile.parentFile == directory(context).canonicalFile &&
-            file.name.startsWith("ghost-update-")) file.delete()
-    }
-    suspend fun download(context: Context, release: AppRelease, progress: (Float) -> Unit): File = withContext(Dispatchers.IO) {
-        val dir = directory(context)
-        // Never overwrite a file whose URI an earlier Android installer may still hold.
-        val id = java.util.UUID.randomUUID().toString()
-        val temp = File(dir, "ghost-update-$id-staging.apk")
-        val apk = File(dir, "ghost-update-$id.apk")
-        var success = false
-        val conn = connection(release.url)
-        try {
-            if (conn.responseCode != 200) error("ดาวน์โหลดไม่สำเร็จ: HTTP " + conn.responseCode)
-            var count = 0L
-            conn.inputStream.use { input ->
-                temp.outputStream().use { out ->
-                    val buf = ByteArray(65536)
-                    while (true) {
-                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        count += n
-                        require(count <= release.size && count <= MAX_BYTES) { "ขนาด APK ไม่ตรง" }
-                        out.write(buf, 0, n)
-                        progress(count.toFloat() / release.size)
-                    }
-                }
-            }
-            verify(context, release, temp)
-            require(temp.renameTo(apk)) { "บันทึก APK ไม่สำเร็จ" }
-            success = true
-            // Only remove old updater-specific cache entries; never remove captured photos.
-            dir.listFiles()?.filter { it != apk && (it.name == "update.apk" || it.name == "update.part" ||
-                (it.name.startsWith("ghost-update-") && it.lastModified() < System.currentTimeMillis()-86400000L)) }
-                ?.forEach { it.delete() }
-            apk
-        } finally { conn.disconnect(); temp.delete(); if (!success) apk.delete() }
-    }
-
-    @Suppress("DEPRECATION")
-    suspend fun verify(context: Context, release: AppRelease, apk: File): Unit = withContext(Dispatchers.IO) {
-        require(apk.canonicalFile.parentFile == directory(context).canonicalFile &&
-            apk.name.startsWith("ghost-update-") && apk.extension == "apk" &&
-            apk.isFile && apk.length() == release.size) { "ไฟล์ APK ไม่ครบหรือหายไป" }
-        val hash = MessageDigest.getInstance("SHA-256")
-        apk.inputStream().buffered().use { input ->
-            val buf = ByteArray(65536)
-            while (true) {
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                val n = input.read(buf)
-                if (n < 0) break
-                hash.update(buf,0,n)
-            }
-        }
-        val digest = hash.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-        require(release.digest.equals("sha256:$digest", true)) { "ไฟล์ APK ไม่ตรงกับ SHA-256" }
-        val pm = context.packageManager
-        val flag = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
-        val incoming = pm.getPackageArchiveInfo(apk.absolutePath, flag) ?: error("ไฟล์ APK ไม่ถูกต้อง")
-        val installed = pm.getPackageInfo(context.packageName, flag)
-        require(incoming.packageName == context.packageName) { "ชื่อแพ็กเกจไม่ตรง" }
-        fun code(p: android.content.pm.PackageInfo) = if (Build.VERSION.SDK_INT >= 28) p.longVersionCode else p.versionCode.toLong()
-        require(code(incoming) > code(installed) && incoming.versionName == release.version) { "เวอร์ชัน APK ไม่ตรง" }
-        require(incoming.applicationInfo?.minSdkVersion?.let { it <= Build.VERSION.SDK_INT } != false) { "Android รุ่นนี้ไม่รองรับ" }
-        fun sign(p: android.content.pm.PackageInfo) = (if (Build.VERSION.SDK_INT >= 28) p.signingInfo?.apkContentsSigners else p.signatures)
-            ?.map { it.toCharsString() }?.toSet().orEmpty()
-        require(sign(incoming).isNotEmpty() && sign(incoming) == sign(installed)) { "ลายเซ็น APK ไม่ตรงกับแอปที่ติดตั้ง" }
-    }
-    fun install(context: Context, apk: File) {
-        val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", apk)
-        context.startActivity(Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        })
-    }
 }
