@@ -105,7 +105,11 @@ class PhotoRepository(
     }
 
     /** Camera-owned private source; keep it until the database commit succeeds. */
-    suspend fun saveCapturedPhoto(source: File, tag: String, replaceId: Long? = null): Long? =
+    suspend fun saveCapturedPhoto(
+        source: File, tag: String, replaceId: Long? = null,
+        jobId: String? = null, capturedAt: Long = System.currentTimeMillis(),
+        commit: (suspend (PhotoEntity) -> Long)? = null
+    ): Long? =
         withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
             val start = System.nanoTime()
             val roots = listOf(File(context.filesDir, "capture_temp"), File(context.cacheDir, "capture_temp"))
@@ -115,7 +119,14 @@ class PhotoRepository(
             val old = replaceId?.let { dao.getById(it) }
             if (replaceId != null && old == null) return@withContext null
             val (kind, idx) = tag.parseTag() ?: error("Invalid capture slot")
-            val file = createCaptureOutput(context.filesDir)
+            val file = if (jobId == null) createCaptureOutput(context.filesDir) else {
+                require(java.util.UUID.fromString(jobId).toString() == jobId)
+                File(context.filesDir, "pic_queue_$jobId.jpg").also { output ->
+                    // Only an uncommitted output from this same job may be retried.
+                    check(dao.getAllSortedByIdxOnce().none { it.filePath == output.absolutePath })
+                    if (output.exists()) check(output.isFile && output.delete())
+                }
+            }
             val result = try {
                 com.phantom.camera.core.CaptureProcessor.process(source, file,
                     engine = com.phantom.camera.core.CaptureProcessor.experimentEngine(context)).also {
@@ -129,11 +140,14 @@ class PhotoRepository(
             withContext(kotlinx.coroutines.NonCancellable) {
                 val entity = old?.copy(filePath = file.absolutePath,
                     width = result.width, height = result.height, editedAt = System.currentTimeMillis())
-                    ?: PhotoEntity(tag = tag, kind = kind, idx = idx, createdAt = System.currentTimeMillis(),
+                    ?: PhotoEntity(tag = tag, kind = kind, idx = idx, createdAt = capturedAt,
                         downloaded = false, downloadedAt = null, editedAt = null, filePath = file.absolutePath,
                         width = result.width, height = result.height, remark = null)
                 val dbStart = System.nanoTime()
-                val id = try { val inserted = dao.upsert(entity); old?.id ?: inserted.takeIf { it > 0 } }
+                val id = try {
+                    if (commit != null) commit(entity)
+                    else { val inserted = dao.upsert(entity); old?.id ?: inserted.takeIf { it > 0 } }
+                }
                     catch (e: Exception) { file.delete(); throw e }
                 if (id != null) {
                     old?.filePath?.takeIf { it.isNotBlank() && it != file.absolutePath }?.let { deleteUnreferenced(it) }
@@ -481,10 +495,10 @@ class PhotoRepository(
         true
     }
     
-    suspend fun deleteAll() {
+    suspend fun deleteAll(clearRecords: (suspend () -> Unit)? = null) {
         withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
             // Called under mutationMutex. Clear records first; never delete live references.
-            dao.deleteAll()
+            if (clearRecords == null) dao.deleteAll() else clearRecords()
             val remaining = dao.getAllSortedByIdxOnce()
             if (remaining.isEmpty()) {
                 context.filesDir.listFiles()?.filter { PhotoFileSafety.isOwnedPhoto(context.filesDir, it) }

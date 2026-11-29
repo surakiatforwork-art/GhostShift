@@ -106,6 +106,8 @@ private data class PhotoPair(val index: Int, val inPhoto: PhotoEntity?, val outP
 fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "system", onThemeModeChanged: (String) -> Unit = {}) {
     val state by viewModel.uiState.collectAsState()
     val progress by viewModel.exportProgress.collectAsState()
+    val captureStatus by viewModel.captureQueueStatus.collectAsState()
+    val clearingAll by viewModel.clearingAll.collectAsState()
     val addedFocus by viewModel.pendingFocus.collectAsState()
     var requestedLocate by remember { mutableStateOf<Long?>(null) }
     var autoScrolling by remember { mutableStateOf(false) }
@@ -149,6 +151,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
     val scope = rememberCoroutineScope()
 
     val snack = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel) { viewModel.photoOperationError.collect { snack.showSnackbar(it) } }
 
     // State for Camera/Edit
     var showCamera by remember { mutableStateOf(false) }
@@ -356,12 +359,12 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
 
     // Internal Camera Output
     fun getOutputDirectory(context: Context): File {
-        return File(context.filesDir, "capture_temp").apply { check(isDirectory || mkdirs()) }
+        return File(context.filesDir, "capture_temp")
     }
 
     // Handlers
     fun onPhotoCaptured(uri: Uri, mirrorHorizontally: Boolean) {
-        // The camera is still fading out. Start the ViewModel-owned save now.
+        // Persist the application-owned capture handoff before the camera closes.
         val rid = editTargetId
         editTargetId = null
         viewModel.saveCapturedPhoto(uri, rid) {
@@ -373,10 +376,14 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted ->
-        if (isGranted) showCamera = true
+        if (isGranted && !viewModel.clearingAll.value) showCamera = true
     }
 
     fun launchCamera(targetId: Long? = null) {
+        if (viewModel.clearingAll.value) {
+            scope.launch { snack.showSnackbar("กำลังลบข้อมูลทั้งหมด") }
+            return
+        }
         editTargetId = targetId
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
              showCamera = true
@@ -577,7 +584,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
     }
     // Only one focus per due photo; no repeated scroll on the 1s clock.
     var lastAlarmFocus by remember { mutableStateOf<Long?>(null) }
-    val focusBlocked = reorderMode || confirmIn != null || reservePair || progress != null ||
+    val focusBlocked = clearingAll || reorderMode || confirmIn != null || reservePair || progress != null ||
         previewPhoto != null || showEditDialog || editChoicePair != null || deleteChoicePair != null ||
         confirmDeleteAll || confirmResetTimer || confirmDeletePendingPhoto != null || confirmDeletePendingPair != null || gateDialog
     val addedReady = addedFocus?.photoId?.let { id -> pendingPairs.any { it.inPhoto?.id == id || it.outPhoto?.id == id } } == true
@@ -731,7 +738,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
                 locateNext = nextPhotoId != null && !nextVisible,
                 locatingNext = requestedLocate != null,
                 nextActionBlocked = focusBlocked,
-                onDeleteAll = { if (requestedLocate == null) confirmDeleteAll = true },
+                onDeleteAll = { if (requestedLocate == null && !viewModel.clearingAll.value) confirmDeleteAll = true },
                 onDownloadNext = { locate ->
                     if (requestedLocate == null && !focusBlocked) {
                         val photo = latestState.pendingPhotos.firstOrNull()?.takeIf { it.filePath.isNotBlank() && !latestState.isExportingNext }
@@ -752,6 +759,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
         },
         bottomBar = {
             Column {
+            com.phantom.camera.core.CaptureQueueIndicator(captureStatus, viewModel::retryCaptures)
             StickyBottomBar(
                 state = state,
                 onStart = {

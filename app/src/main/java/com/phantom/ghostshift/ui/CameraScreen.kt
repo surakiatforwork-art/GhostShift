@@ -111,6 +111,7 @@ fun CameraScreen(
         }
         val observer = androidx.lifecycle.Observer<PreviewView.StreamState> { state ->
             streaming = state == PreviewView.StreamState.STREAMING
+            if (streaming) error = null
         }
         previewView.addOnLayoutChangeListener(listener)
         previewView.previewStreamState.observe(lifecycleOwner, observer)
@@ -126,7 +127,8 @@ fun CameraScreen(
         error = null
         var provider: ProcessCameraProvider? = null
         try {
-            provider = context.getCameraProvider()
+            provider = kotlinx.coroutines.withTimeoutOrNull(8000L) { context.getCameraProvider() }
+                ?: error("Camera provider timeout")
             canSwitch = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) &&
                 provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
             val requested = CameraSelector.Builder().requireLensFacing(lensFacing).build()
@@ -149,8 +151,7 @@ fun CameraScreen(
                 .addUseCase(imageCapture)
                 .build()
             // Shared sensor crop: exactly the visible 3:4 frame, not the full phone screen.
-            // PreviewView already mirrors the front camera; the existing repository
-            // mirrors the saved front-camera image once, so no extra TextureView flip.
+            // PreviewView mirrors the front camera; saved captures receive no extra mirror.
             provider.bindToLifecycle(lifecycleOwner, requested, group)
             cameraBound = true
             awaitCancellation()
@@ -175,7 +176,10 @@ fun CameraScreen(
         error = null
         lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
             CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
-        snapshotFlow { (cameraBound && streaming) || error != null }.first { it }
+        val streamReady = kotlinx.coroutines.withTimeoutOrNull(8000L) {
+            snapshotFlow { (cameraBound && streaming) || error != null }.first { it }
+        } != null
+        if (!streamReady) error = "กล้องไม่ตอบสนอง กรุณาปิดแล้วเปิดกล้องใหม่"
         lensCover.animateTo(0f, tween(240, easing = FastOutSlowInEasing))
         switching = false
     }
@@ -183,6 +187,13 @@ fun CameraScreen(
         if (switching || closing) return@LaunchedEffect
         lensCover.animateTo(if ((cameraBound && streaming) || error != null) 0f else 1f,
             tween(240, easing = FastOutSlowInEasing))
+    }
+
+    LaunchedEffect(cameraBound, streaming, switching, closing) {
+        if (!cameraBound || streaming || switching || closing) return@LaunchedEffect
+        delay(8000L)
+        if (!streaming && lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+            error = "กล้องไม่ตอบสนอง กรุณาปิดแล้วเปิดกล้องใหม่"
     }
 
     val ready = cameraBound && streaming && !captureLocked && !switching && !closing && !shutterAnimating
@@ -207,7 +218,6 @@ fun CameraScreen(
             }
         }
         takePhoto(
-            filenameFormat = "yyyy-MM-dd-HH-mm-ss-SSS",
             imageCapture = imageCapture,
             outputDirectory = outputDirectory,
             mirrorHorizontally = false,
@@ -220,6 +230,8 @@ fun CameraScreen(
             onError = {
                 captureLocked = false
                 android.util.Log.e("CameraScreen", "Capture failed", it)
+                android.widget.Toast.makeText(context.applicationContext,
+                    "ถ่ายภาพไม่สำเร็จ กรุณาลองใหม่", android.widget.Toast.LENGTH_SHORT).show()
             }
         )
     }
@@ -316,7 +328,6 @@ fun CameraScreen(
 }
 
 private fun takePhoto(
-    filenameFormat: String,
     imageCapture: ImageCapture,
     outputDirectory: File,
     mirrorHorizontally: Boolean,
@@ -324,10 +335,13 @@ private fun takePhoto(
     onImageCaptured: (Uri, Boolean) -> Unit,
     onError: (ImageCaptureException) -> Unit
 ) {
-    val photoFile = File(
-        outputDirectory,
-        java.text.SimpleDateFormat(filenameFormat, java.util.Locale.US).format(System.currentTimeMillis()) + ".jpg"
-    )
+    val photoFile = try {
+        check(outputDirectory.isDirectory || outputDirectory.mkdirs())
+        File.createTempFile("capture_", ".jpg", outputDirectory)
+    } catch (e: Exception) {
+        onError(ImageCaptureException(ImageCapture.ERROR_FILE_IO, "Cannot create capture file", e))
+        return
+    }
 
     val outputOptions = ImageCapture.OutputFileOptions.Builder(photoFile).build()
 
@@ -336,6 +350,7 @@ private fun takePhoto(
         executor,
         object : ImageCapture.OnImageSavedCallback {
             override fun onError(exc: ImageCaptureException) {
+                photoFile.delete()
                 onError(exc)
             }
 

@@ -25,6 +25,7 @@ class PhotoDataSafetyTest {
         val ctx = object : ContextWrapper(base) {
             override fun getFilesDir() = files
             override fun getCacheDir() = cache
+            override fun getApplicationContext(): android.content.Context = this
         }
         val db = Room.inMemoryDatabaseBuilder(base, AppDatabase::class.java).build()
         try { block(ctx, db) } finally { db.close(); root.deleteRecursively() }
@@ -101,6 +102,75 @@ class PhotoDataSafetyTest {
             assertTrue(ctx.cacheDir.deleteRecursively())
             assertArrayEquals(bytes, saved.readBytes())
             assertEquals(saved.absolutePath, db.photosDao().getById(id)?.filePath)
+        }
+    }
+
+    @Test fun interruptedHandoffResumesInOrderAndClearAllCancelsQueue() = runBlocking {
+        isolated { ctx, db ->
+            val controller = GhostCaptureController(ctx, db, PhotoRepository(ctx, db.photosDao()))
+            val root = File(ctx.filesDir, "capture_temp").apply { mkdirs() }
+            val inbox = com.phantom.camera.core.CaptureInbox(root)
+            fun handoff(index: Int): File {
+                val source = File(root, "capture_$index.jpg").also(::jpeg)
+                val payload = org.json.JSONObject().put("id", UUID.randomUUID().toString())
+                    .put("target", org.json.JSONObject.NULL).toString()
+                inbox.write(source, payload, index.toLong())
+                return source
+            }
+            try {
+                val first = handoff(1)
+                val second = handoff(2)
+                val third = handoff(3)
+                // Simulate death immediately after Room registered the first handoff.
+                db.captureJobs().insert(inbox.read(inbox.journal(first)))
+                assertFalse(controller.queue.drain())
+                val rows = db.photosDao().getAllSortedByIdxOnce()
+                assertEquals(listOf("IN-1","OUT-1","IN-2"), rows.map { it.tag })
+                assertEquals(listOf(1L,2L,3L), rows.map { it.createdAt })
+                assertTrue(rows.all { File(it.filePath).isFile })
+                assertTrue(listOf(first,second,third).none { it.exists() })
+                assertTrue(db.captureJobs().all().isEmpty())
+                assertTrue(inbox.pending().isEmpty())
+                assertFalse(controller.queue.drain())
+                assertEquals(3,db.photosDao().getAllSortedByIdxOnce().size)
+                val next = handoff(4)
+                db.captureJobs().insert(inbox.read(inbox.journal(next)))
+                val last = handoff(5)
+                controller.clearAll()
+                assertTrue(db.photosDao().getAllSortedByIdxOnce().isEmpty())
+                assertTrue(db.captureJobs().all().isEmpty())
+                assertFalse(next.exists()); assertFalse(last.exists())
+                assertTrue(inbox.pending().isEmpty())
+                assertFalse(controller.queue.drain())
+                assertTrue(db.photosDao().getAllSortedByIdxOnce().isEmpty())
+            } finally { controller.queue.close() }
+        }
+    }
+
+    @Test fun failedHeadRetainsSourceAndCanRetryWithoutReordering() = runBlocking {
+        isolated { ctx, db ->
+            val controller = GhostCaptureController(ctx, db, PhotoRepository(ctx, db.photosDao()))
+            val root = File(ctx.filesDir, "capture_temp").apply { mkdirs() }
+            val inbox = com.phantom.camera.core.CaptureInbox(root)
+            val first = File(root,"capture_1.jpg").apply { createNewFile() }
+            val second = File(root,"capture_2.jpg").also(::jpeg)
+            try {
+                for ((index,file) in listOf(first,second).withIndex()) {
+                    val payload = org.json.JSONObject().put("id", UUID.randomUUID().toString())
+                        .put("target", org.json.JSONObject.NULL).toString()
+                    inbox.write(file,payload,index.toLong())
+                }
+                assertTrue(controller.queue.drain())
+                assertTrue(controller.queue.drain())
+                assertFalse(controller.queue.drain())
+                assertEquals(3,db.captureJobs().head()?.failures)
+                assertTrue(first.exists() && second.exists())
+                assertTrue(db.photosDao().getAllSortedByIdxOnce().isEmpty())
+                jpeg(first)
+                db.captureJobs().retry(requireNotNull(db.captureJobs().head()).sequence)
+                assertFalse(controller.queue.drain())
+                assertEquals(listOf("IN-1","OUT-1"),db.photosDao().getAllSortedByIdxOnce().map { it.tag })
+            } finally { controller.queue.close() }
         }
     }
 

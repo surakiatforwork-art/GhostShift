@@ -82,8 +82,15 @@ private data class AlarmKey(
 class MainViewModel(
     private val repo: PhotoRepository,
     private val prefs: UserPreferences,
-    private val alarmScheduler: AlarmScheduler
+    private val alarmScheduler: AlarmScheduler,
+    private val captureController: com.phantom.ghostshift.data.GhostCaptureController
 ) : ViewModel() {
+    val captureQueueStatus = captureController.queue.status
+    fun retryCaptures() = captureController.queue.retry()
+    private val _clearingAll = MutableStateFlow(false)
+    val clearingAll: StateFlow<Boolean> = _clearingAll
+    private val _photoOperationError = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val photoOperationError = _photoOperationError.asSharedFlow()
 
     private val _now = MutableStateFlow(System.currentTimeMillis())
     private val isExportingNext = MutableStateFlow(false)
@@ -187,6 +194,9 @@ class MainViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MainUiState())
 
     init {
+        viewModelScope.launch {
+            captureController.savedIds.collect { focusAdded(it) }
+        }
         // 1) Clock ticker (UI countdown only)
         viewModelScope.launch {
             while (true) {
@@ -304,42 +314,28 @@ class MainViewModel(
     }
 
     fun deleteAll() {
+        if (!_clearingAll.compareAndSet(false, true)) return
         viewModelScope.launch {
-            shiftMutex.withLock {
-                importMutex.withLock {
+            try {
+                shiftMutex.withLock {
+                    captureController.clearAll()
                     prefs.resetShift()
                     alarmScheduler.stopTimerAlerts()
                     lastAlarmKey = null
                     _pendingFocus.value = null
-                    repo.deleteAll()
                 }
-            }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                android.util.Log.e("GhostShift", "Clear all failed", e)
+                _photoOperationError.tryEmit("ลบทั้งหมดไม่สำเร็จ กรุณาตรวจสอบแล้วลองใหม่")
+            } finally { _clearingAll.value = false }
         }
     }
 
     fun saveCapturedPhoto(uri: Uri, targetId: Long?, onError: () -> Unit) {
-        viewModelScope.launch {
-            importMutex.withLock {
-                try {
-                    val file = java.io.File(requireNotNull(uri.path))
-                    val id = if (targetId != null) {
-                        val old = repo.getById(targetId) ?: error("Missing target")
-                        repo.saveCapturedPhoto(file, old.tag, targetId)
-                    } else {
-                        val current = repo.allPhotosNowSorted()
-                        val tag = SlotManager.computeNextSlot(current.filter { it.filePath.isNotBlank() }.map { it.toSchedulePhoto() })
-                        val reserved = current.firstOrNull { it.tag == tag && it.filePath.isBlank() }
-                        repo.saveCapturedPhoto(file, tag, reserved?.id)
-                    }
-                    if (id == null || id <= 0) error("Capture was not saved")
-                    focusAdded(id)
-                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                  catch (e: Exception) {
-                    android.util.Log.e("PhantomCameraCore", "Capture save failed", e)
-                    onError()
-                }
-            }
-        }
+        val path = uri.path
+        if (path == null) { onError(); return }
+        captureController.submit(java.io.File(path), targetId)
     }
 
     fun addPhotoFromPicker(uri: Uri, mirrorHorizontally: Boolean = false) {
@@ -531,12 +527,13 @@ class MainViewModel(
 class MainViewModelFactory(
     private val repo: PhotoRepository,
     private val prefs: UserPreferences,
-    private val alarmScheduler: AlarmScheduler
+    private val alarmScheduler: AlarmScheduler,
+    private val captureController: com.phantom.ghostshift.data.GhostCaptureController
 ) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(MainViewModel::class.java)) {
             @Suppress("UNCHECKED_CAST")
-            return MainViewModel(repo, prefs, alarmScheduler) as T
+            return MainViewModel(repo, prefs, alarmScheduler, captureController) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class")
     }
