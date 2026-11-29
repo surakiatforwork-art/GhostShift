@@ -111,13 +111,16 @@ class PhotoRepository(
             val roots = listOf(File(context.filesDir, "capture_temp"), File(context.cacheDir, "capture_temp"))
                 .map { it.canonicalFile }
             require(source.canonicalFile.parentFile in roots && source.isFile)
+            com.phantom.camera.core.DurablePhotoFile.sync(source)
             val old = replaceId?.let { dao.getById(it) }
             if (replaceId != null && old == null) return@withContext null
             val (kind, idx) = tag.parseTag() ?: error("Invalid capture slot")
             val file = createCaptureOutput(context.filesDir)
             val result = try {
                 com.phantom.camera.core.CaptureProcessor.process(source, file,
-                    engine = com.phantom.camera.core.CaptureProcessor.experimentEngine(context))
+                    engine = com.phantom.camera.core.CaptureProcessor.experimentEngine(context)).also {
+                    com.phantom.camera.core.DurablePhotoFile.sync(file)
+                }
             } catch (e: Exception) {
                 file.delete()
                 throw e
@@ -159,6 +162,8 @@ class PhotoRepository(
             try {
                 FileOutputStream(file).use { out ->
                     check(bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) { "JPEG encode failed" }
+                    out.flush()
+                    out.fd.sync()
                 }
             } catch (e: Exception) {
                 file.delete()

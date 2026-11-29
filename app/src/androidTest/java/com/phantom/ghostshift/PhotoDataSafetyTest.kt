@@ -84,6 +84,26 @@ class PhotoDataSafetyTest {
         }
     }
 
+    @Test fun cachePurgePreservesCaptureSourceAndSavedPhoto() = runBlocking {
+        isolated { ctx, db ->
+            val source = File(File(ctx.filesDir, "capture_temp").apply { mkdirs() }, "raw.jpg").also(::jpeg)
+            val original = source.readBytes()
+            File(ctx.cacheDir, "arbitrary.jpg").also(::jpeg)
+            assertTrue(ctx.cacheDir.deleteRecursively())
+            assertArrayEquals(original, source.readBytes())
+            val id = requireNotNull(PhotoRepository(ctx, db.photosDao()).saveCapturedPhoto(source, "IN-1"))
+            val saved = File(requireNotNull(db.photosDao().getById(id)).filePath)
+            val bytes = saved.readBytes()
+            assertTrue(bytes.isNotEmpty())
+            assertFalse(source.exists())
+            assertTrue(ctx.cacheDir.mkdirs())
+            File(ctx.cacheDir, "unrelated.tmp").writeText("cache")
+            assertTrue(ctx.cacheDir.deleteRecursively())
+            assertArrayEquals(bytes, saved.readBytes())
+            assertEquals(saved.absolutePath, db.photosDao().getById(id)?.filePath)
+        }
+    }
+
     @Test fun swapAndDeleteKeepSharedReferences() = runBlocking {
         isolated { ctx, db ->
             val dao = db.photosDao()
