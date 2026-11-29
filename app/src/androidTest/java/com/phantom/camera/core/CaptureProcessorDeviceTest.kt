@@ -83,7 +83,7 @@ class CaptureProcessorDeviceTest {
         try {
             val source=File(dir,"source.jpg"); fixture(source,3000,4000,1)
             val times=mutableMapOf<CaptureProcessor.Engine, MutableList<Long>>()
-            repeat(4) { i ->
+            repeat(11) { i ->
                 val order=if(i%2==0) listOf(CaptureProcessor.Engine.ANDROID,CaptureProcessor.Engine.RUST)
                     else listOf(CaptureProcessor.Engine.RUST,CaptureProcessor.Engine.ANDROID)
                 for(engine in order) {
@@ -94,7 +94,10 @@ class CaptureProcessorDeviceTest {
                     if(i>0) times.getOrPut(engine){mutableListOf()}.add(elapsed)
                 }
             }
-            for((engine,samples) in times) Log.i("PhantomCameraBenchmark","$engine samples=$samples medianMs=${samples.sorted()[1]}")
+            for((engine,samples) in times) {
+                val sorted = samples.sorted()
+                Log.i("PhantomCameraBenchmark","$engine samples=$samples medianMs=${(sorted[4]+sorted[5])/2} p90Ms=${sorted[8]} nativeHeapBytes=${android.os.Debug.getNativeHeapAllocatedSize()}")
+            }
         } finally { dir.deleteRecursively() }
     }
 }

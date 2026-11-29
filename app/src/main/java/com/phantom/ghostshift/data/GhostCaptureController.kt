@@ -72,7 +72,10 @@ class GhostCaptureController(
                     }
                 }
                 (inboxSources + discarded.map { File(it.sourcePath) }).distinct().forEach { source ->
-                    if (queue.isOwnedSource(source)) source.delete()
+                    if (queue.isOwnedSource(source)) {
+                        NativeAttemptGuard.complete(source)
+                        source.delete()
+                    }
                 }
             }
         }

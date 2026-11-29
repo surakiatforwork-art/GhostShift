@@ -60,11 +60,7 @@ object CaptureProcessor {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(source.absolutePath, bounds)
             require(bounds.outWidth > 0 && bounds.outHeight > 0)
-            val originalShort = minOf(bounds.outWidth, bounds.outHeight)
-            val originalLong = maxOf(bounds.outWidth, bounds.outHeight)
-            val cropLong = minOf(originalShort / 3, originalLong / 4) * 4
-            var sample = 1
-            while (cropLong / (sample * 2) >= EDGE) sample *= 2
+            val sample = CaptureDecodeBudget.sample(bounds.outWidth, bounds.outHeight, EDGE)
             val decoded = BitmapFactory.decodeFile(source.absolutePath, BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888

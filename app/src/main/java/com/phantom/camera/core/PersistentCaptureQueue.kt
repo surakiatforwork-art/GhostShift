@@ -7,6 +7,7 @@ import androidx.work.*
 import java.io.File
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -22,6 +23,9 @@ class PersistentCaptureQueue(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val drainMutex = Mutex()
     private val submitMutex = Mutex()
+    // Conflated wake-up signals, not the durable jobs themselves. A burst of captures
+    // must not create one coroutine/WorkManager request per shutter press.
+    private val wakeups = Channel<Unit>(Channel.CONFLATED)
     private val captureRoot = File(app.filesDir, "capture_temp")
     private val inbox = CaptureInbox(captureRoot)
     private val inboxIssues = MutableStateFlow<Set<String>>(emptySet())
@@ -33,6 +37,16 @@ class PersistentCaptureQueue(
         Log.e(TAG, "Queue status unavailable", error)
         emit(CaptureQueueStatus(1, true))
     }.stateIn(scope, SharingStarted.Eagerly, CaptureQueueStatus())
+
+    init {
+        scope.launch {
+            for (signal in wakeups) {
+                try { scheduleAndDrain() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Log.e(TAG, "Capture scheduler failed", e) }
+            }
+        }
+    }
 
     /** Called on the CameraX callback, before the camera closes. A small AtomicFile
      * records the destination immediately; image processing and Room run off UI. */
@@ -99,25 +113,26 @@ class PersistentCaptureQueue(
     }
 
     /** Startup recovery and every newly accepted JPEG. */
-    fun kick() {
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    submitMutex.withLock { registerInboxLocked() }
-                    if (dao.head() != null || inboxIssues.value.isNotEmpty()) {
-                        val request = OneTimeWorkRequestBuilder<CaptureQueueWorker>()
-                            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, java.util.concurrent.TimeUnit.SECONDS)
-                            .build()
-                        WorkManager.getInstance(app).enqueueUniqueWork(WORK_NAME,
-                            ExistingWorkPolicy.APPEND_OR_REPLACE, request)
-                    }
+    fun kick() { wakeups.trySend(Unit) }
+
+    private suspend fun scheduleAndDrain() {
+        try {
+            withContext(Dispatchers.IO) {
+                submitMutex.withLock { registerInboxLocked() }
+                if (dao.head() != null || inboxIssues.value.isNotEmpty()) {
+                    val request = OneTimeWorkRequestBuilder<CaptureQueueWorker>()
+                        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+                    // Persist the recovery request before starting the fast in-process drain.
+                    WorkManager.getInstance(app).enqueueUniqueWork(WORK_NAME,
+                        ExistingWorkPolicy.APPEND_OR_REPLACE, request).result.get()
                 }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { Log.w(TAG, "WorkManager scheduling failed; startup recovery remains available", e) }
-            try { drain() }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { Log.e(TAG, "Capture drain failed", e) }
-        }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Log.w(TAG, "WorkManager scheduling failed; startup recovery remains available", e) }
+        try { drain() }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Log.e(TAG, "Capture drain failed", e) }
     }
 
     /** True means a transient problem should be retried by WorkManager. */
@@ -197,7 +212,7 @@ class PersistentCaptureQueue(
 
     fun isOwnedSource(file: File): Boolean = inbox.owns(file)
 
-    internal fun close() { scope.cancel() }
+    internal fun close() { wakeups.close(); scope.cancel() }
 
     companion object {
         const val MAX_FAILURES = 3

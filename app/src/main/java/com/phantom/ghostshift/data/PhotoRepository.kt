@@ -129,8 +129,10 @@ class PhotoRepository(
             }
             val result = try {
                 com.phantom.camera.core.CaptureProcessor.process(source, file,
-                    engine = com.phantom.camera.core.CaptureProcessor.experimentEngine(context)).also {
+                    engine = com.phantom.camera.core.NativeAttemptGuard.select(source,
+                        com.phantom.camera.core.CaptureProcessor.experimentEngine(context))).also {
                     com.phantom.camera.core.DurablePhotoFile.sync(file)
+                    com.phantom.camera.core.NativeAttemptGuard.complete(source)
                 }
             } catch (e: Exception) {
                 file.delete()
