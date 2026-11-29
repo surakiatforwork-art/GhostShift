@@ -34,6 +34,10 @@ class PhotoRepository(
         private const val TAG = "PhotoRepository"
         private const val EXPORT_FOLDER = "GhostShift"
 
+        // java.io.File requires a prefix of at least three characters.
+        internal fun createCaptureOutput(directory: File): File =
+            File.createTempFile("pic_", ".jpg", directory)
+
         internal fun buildExportFileName(tag: String, exportedAt: Long): String {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).apply {
                 timeZone = TimeZone.getTimeZone("UTC")
@@ -89,7 +93,7 @@ class PhotoRepository(
             val old = replaceId?.let { dao.getById(it) }
             if (replaceId != null && old == null) return@withContext null
             val (kind, idx) = tag.parseTag() ?: error("Invalid capture slot")
-            val file = File.createTempFile("p_", ".jpg", context.filesDir)
+            val file = createCaptureOutput(context.filesDir)
             val result = try {
                 com.phantom.camera.core.CaptureProcessor.process(source, file,
                     engine = com.phantom.camera.core.CaptureProcessor.experimentEngine(context))
