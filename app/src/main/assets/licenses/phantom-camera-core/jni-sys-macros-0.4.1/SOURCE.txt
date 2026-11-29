@@ -1,0 +1,1 @@
+﻿jni-sys-macros 0.4.1, MIT OR Apache-2.0; license texts from the same upstream jni-rs/jni-sys repository (jni-sys 0.4.1). https://github.com/jni-rs/jni-sys

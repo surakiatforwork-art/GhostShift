@@ -6,14 +6,14 @@ plugins {
 
 android {
     namespace = "com.phantom.ghostshift"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.phantom.ghostshift"
         minSdk = 26 // Android 8.0+ (Practical minimum, though target is 13+)
         targetSdk = 34
-        versionCode = 69
-        versionName = "1.68"
+        versionCode = 70
+        versionName = "1.69-beta.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -42,6 +42,9 @@ android {
         kotlinCompilerExtensionVersion = "1.5.4"
     }
     packaging {
+        // AGP 8.2 does not page-align uncompressed JNI libraries at 16 KB.
+        // Extract compressed native libraries at install time instead.
+        jniLibs { useLegacyPackaging = true }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -73,7 +76,7 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.0.0")
 
     // CameraX
-    val cameraxVersion = "1.3.1"
+    val cameraxVersion = "1.4.1"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")

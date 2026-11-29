@@ -31,14 +31,22 @@ class UpdateState(private val context: Context, private val scope: CoroutineScop
     var prompt by mutableStateOf(false)
     var ready by mutableStateOf<File?>(null); private set
     private var offered: String? = null
+    private var betaSelected = false
+    var installing by mutableStateOf(false); private set
 
-    fun check(automatic: Boolean = false) {
-        if (checking || downloading) return
+    fun check(automatic: Boolean = false, includeBeta: Boolean = false) {
+        if (checking || downloading || installing) return
+        betaSelected = includeBeta
         checking = true
         if (!automatic) status = "กำลังตรวจสอบ..."
         scope.launch {
             try {
-                val found = AppUpdater.check(context)
+                val found = AppUpdater.check(context, includeBeta)
+                if (found != release) {
+                    val obsolete = ready
+                    ready = null
+                    AppUpdater.discard(context, obsolete)
+                }
                 release = found
                 status = if (found == null) "เป็นเวอร์ชันล่าสุดแล้ว" else "มีเวอร์ชันใหม่ v" + found.version
                 if (automatic && found != null && offered != found.version) {
@@ -51,13 +59,17 @@ class UpdateState(private val context: Context, private val scope: CoroutineScop
         }
     }
     fun download() {
-        val selected = release ?: return
-        if (downloading || checking) return
+        if (release == null || downloading || checking || installing) return
+        val previous = ready
         prompt = false; downloading = true; progress = 0f; ready = null
         status = "กำลังดาวน์โหลด"
         scope.launch {
             try {
-                // Marshal progress changes to the main dispatcher.
+                AppUpdater.discard(context, previous)
+                // Refresh the selected channel before every retry; never reuse an old download.
+                val selected = AppUpdater.check(context, betaSelected)
+                release = selected
+                if (selected == null) { status = "เป็นเวอร์ชันล่าสุดแล้ว"; return@launch }
                 val apk = AppUpdater.download(context, selected) { value -> progress = value }
                 ready = apk
                 status = "ดาวน์โหลดและตรวจสอบ APK สำเร็จ"
@@ -66,7 +78,31 @@ class UpdateState(private val context: Context, private val scope: CoroutineScop
             finally { downloading = false }
         }
     }
-    fun installationRequested() { ready = null; status = "ยืนยันการติดตั้งในหน้าต่าง Android" }
+    fun installReady() {
+        val apk = ready ?: return
+        val selected = release ?: return
+        if (installing || checking || downloading) return
+        installing = true
+        scope.launch {
+            try {
+                AppUpdater.verify(context, selected, apk)
+                AppUpdater.install(context, apk)
+                installationRequested()
+            } catch (e: CancellationException) { throw e }
+              catch (e: Exception) {
+                ready = null
+                AppUpdater.discard(context, apk)
+                status = "ติดตั้งไม่ได้ กรุณาตรวจสอบหรือดาวน์โหลดใหม่: " + (e.message ?: "")
+            } finally { installing = false }
+        }
+    }
+    fun installationRequested() { ready = null; status = "ยืนยันใน Android หากติดตั้งไม่สำเร็จ ให้ตรวจสอบเวอร์ชันหรือดาวน์โหลดใหม่" }
+    fun discardReady() {
+        val file = ready
+        ready = null
+        scope.launch { AppUpdater.discard(context, file) }
+        status = "ยกเลิกไฟล์อัปเดตแล้ว ดาวน์โหลดใหม่ได้"
+    }
     fun installationFailed(message: String) { status = message }
 }
 
@@ -79,9 +115,7 @@ fun UpdateHost(content: @Composable () -> Unit) {
     val state = remember(context, scope) { UpdateState(context, scope) }
     var awaitingPermission by remember { mutableStateOf(false) }
     fun launchInstaller() {
-        val apk = state.ready ?: return
-        try { AppUpdater.install(context, apk); state.installationRequested() }
-        catch (e: Exception) { state.installationFailed("เปิดตัวติดตั้งไม่สำเร็จ") }
+        state.installReady()
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         awaitingPermission = false
@@ -110,7 +144,7 @@ fun UpdateHost(content: @Composable () -> Unit) {
             } }
         )
         if (state.ready != null && !awaitingPermission) GhostDialog(
-            onDismissRequest = { state.installationRequested() },
+            onDismissRequest = { if (!state.installing) state.discardReady() },
             kind = DialogKind.Success,
             title = { Text("พร้อมติดตั้ง") },
             text = { Text("Android จะขอให้ยืนยันการติดตั้ง หากยังไม่ได้ให้สิทธิ์ติดตั้งแอปที่ไม่รู้จัก ระบบจะเปิดหน้าตั้งค่าสิทธิ์ก่อน") },
@@ -122,7 +156,7 @@ fun UpdateHost(content: @Composable () -> Unit) {
                     catch (e: Exception) { awaitingPermission = false; state.installationFailed("เปิดหน้าสิทธิ์ไม่ได้") }
                 }
             }) { Text("ติดตั้ง") } },
-            dismissButton = { GhostDialogButton(tone = UtilityTone.Neutral, onClick = { state.installationRequested() }) { Text("ภายหลัง") } }
+            dismissButton = { GhostDialogButton(tone = UtilityTone.Neutral, onClick = { if (!state.installing) state.discardReady() }) { Text("ยกเลิกไฟล์") } }
         )
     }
 }
@@ -135,7 +169,8 @@ fun UpdateSettingsCard() {
             Text("อัปเดตแอป", style = MaterialTheme.typography.titleMedium, color = MintText, fontWeight = FontWeight.Bold)
             Text("GhostShift v" + state.version, color = MintText)
             if (state.status.isNotBlank()) Text(state.status, style = MaterialTheme.typography.bodySmall, color = MintMuted)
-            OutlinedButton(onClick = { state.check() }, enabled = !state.checking && !state.downloading, modifier = Modifier.fillMaxWidth()) { Text("ตรวจสอบการอัปเดต") }
+            OutlinedButton(onClick = { state.check() }, enabled = !state.checking && !state.downloading && !state.installing, modifier = Modifier.fillMaxWidth()) { Text("ตรวจสอบการอัปเดต") }
+            OutlinedButton(onClick = { state.check(includeBeta = true) }, enabled = !state.checking && !state.downloading && !state.installing, modifier = Modifier.fillMaxWidth()) { Text("ตรวจสอบรุ่น Beta (สมัครใจ)") }
             if (state.release != null) Button(onClick = { state.download() }, enabled = !state.checking && !state.downloading, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = MintAccent)) { Text("อัปเดตเป็น v" + state.release?.version) }
         }
     }

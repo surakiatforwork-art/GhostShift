@@ -317,6 +317,31 @@ class MainViewModel(
         }
     }
 
+    fun saveCapturedPhoto(uri: Uri, targetId: Long?, onError: () -> Unit) {
+        viewModelScope.launch {
+            importMutex.withLock {
+                try {
+                    val file = java.io.File(requireNotNull(uri.path))
+                    val id = if (targetId != null) {
+                        val old = repo.getById(targetId) ?: error("Missing target")
+                        repo.saveCapturedPhoto(file, old.tag, targetId)
+                    } else {
+                        val current = repo.allPhotosNowSorted()
+                        val tag = SlotManager.computeNextSlot(current.filter { it.filePath.isNotBlank() }.map { it.toSchedulePhoto() })
+                        val reserved = current.firstOrNull { it.tag == tag && it.filePath.isBlank() }
+                        repo.saveCapturedPhoto(file, tag, reserved?.id)
+                    }
+                    if (id == null || id <= 0) error("Capture was not saved")
+                    focusAdded(id)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                  catch (e: Exception) {
+                    android.util.Log.e("PhantomCameraCore", "Capture save failed", e)
+                    onError()
+                }
+            }
+        }
+    }
+
     fun addPhotoFromPicker(uri: Uri, mirrorHorizontally: Boolean = false) {
         addPhotosFromPicker(listOf(uri), mirrorHorizontally)
     }

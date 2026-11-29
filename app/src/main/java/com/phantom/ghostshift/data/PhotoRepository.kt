@@ -80,6 +80,42 @@ class PhotoRepository(
         return processAndSave(uri, photo.tag, replaceId = id, mirrorHorizontally = mirrorHorizontally)
     }
 
+    /** Camera-owned cache file; gallery/share imports keep their existing behavior. */
+    suspend fun saveCapturedPhoto(source: File, tag: String, replaceId: Long? = null): Long? =
+        withContext(Dispatchers.IO) {
+            val start = System.nanoTime()
+            val cache = File(context.cacheDir, "capture_temp").canonicalFile
+            require(source.canonicalFile.parentFile == cache && source.isFile)
+            val old = replaceId?.let { dao.getById(it) }
+            if (replaceId != null && old == null) return@withContext null
+            val (kind, idx) = tag.parseTag() ?: error("Invalid capture slot")
+            val file = File.createTempFile("p_", ".jpg", context.filesDir)
+            val result = try {
+                com.phantom.camera.core.CaptureProcessor.process(source, file,
+                    engine = com.phantom.camera.core.CaptureProcessor.experimentEngine(context))
+            } catch (e: Exception) {
+                file.delete()
+                throw e
+            }
+            // Once processing succeeds, finish the DB/file handoff even during navigation.
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val entity = old?.copy(filePath = file.absolutePath,
+                    width = result.width, height = result.height, editedAt = System.currentTimeMillis())
+                    ?: PhotoEntity(tag = tag, kind = kind, idx = idx, createdAt = System.currentTimeMillis(),
+                        downloaded = false, downloadedAt = null, editedAt = null, filePath = file.absolutePath,
+                        width = result.width, height = result.height, remark = null)
+                val dbStart = System.nanoTime()
+                val id = try { val inserted = dao.upsert(entity); old?.id ?: inserted.takeIf { it > 0 } }
+                    catch (e: Exception) { file.delete(); throw e }
+                if (id != null) {
+                    old?.filePath?.takeIf { it.isNotBlank() && it != file.absolutePath }?.let { File(it).delete() }
+                    source.delete()
+                }
+                Log.i("PhantomCameraCore", "ghost saved engine=${result.engine} dbMs=${(System.nanoTime()-dbStart)/1_000_000} repositoryMs=${(System.nanoTime()-start)/1_000_000}")
+                id
+            }
+        }
+
     private suspend fun processAndSave(
         uri: Uri,
         tag: String,

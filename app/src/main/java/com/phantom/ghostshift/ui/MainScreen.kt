@@ -355,21 +355,16 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
 
     // Internal Camera Output
     fun getOutputDirectory(context: Context): File {
-        val mediaDir = context.externalMediaDirs.firstOrNull()?.let {
-            File(it, "GhostShiftPhotos").apply { mkdirs() }
-        }
-        return if (mediaDir != null && mediaDir.exists()) mediaDir else context.filesDir
+        return File(context.cacheDir, "capture_temp").apply { check(isDirectory || mkdirs()) }
     }
 
     // Handlers
     fun onPhotoCaptured(uri: Uri, mirrorHorizontally: Boolean) {
-        showCamera = false
+        // The camera is still fading out. Start the ViewModel-owned save now.
         val rid = editTargetId
-        if (rid != null) {
-            viewModel.replacePhoto(rid, uri, mirrorHorizontally)
-            editTargetId = null
-        } else {
-            viewModel.addPhotoFromPicker(uri, mirrorHorizontally)
+        editTargetId = null
+        viewModel.saveCapturedPhoto(uri, rid) {
+            android.widget.Toast.makeText(context, "ไม่สามารถบันทึกภาพได้", android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
