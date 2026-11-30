@@ -16,6 +16,7 @@ import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -152,9 +153,36 @@ fun CameraScreen(
                 .build()
             // Shared sensor crop: exactly the visible 3:4 frame, not the full phone screen.
             // PreviewView mirrors the front camera; saved captures receive no extra mirror.
-            provider.bindToLifecycle(lifecycleOwner, requested, group)
-            cameraBound = true
-            awaitCancellation()
+            val camera = provider.bindToLifecycle(lifecycleOwner, requested, group)
+            if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                // CameraX can reset zoom when the lifecycle stops; reapply before
+                // enabling the shutter or revealing the new preview on resume.
+                lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                    cameraBound = false
+                    try {
+                        kotlinx.coroutines.withTimeout(8000L) {
+                            snapshotFlow { streaming }.first { it }
+                            val applied = com.phantom.camera.core.CameraFraming.applyFront(
+                                camera, ContextCompat.getMainExecutor(context))
+                            android.util.Log.i("CameraFraming", "Front zoom applied: $applied")
+                        }
+                        cameraBound = true
+                        awaitCancellation()
+                    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                        error = "กล้องไม่ตอบสนอง กรุณาปิดแล้วเปิดกล้องใหม่"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        android.util.Log.e("CameraFraming", "Unable to apply front zoom", e)
+                        error = "ปรับมุมมองกล้องไม่ได้ กรุณาปิดแล้วเปิดกล้องใหม่"
+                    } finally {
+                        cameraBound = false
+                    }
+                }
+            } else {
+                cameraBound = true
+                awaitCancellation()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
