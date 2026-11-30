@@ -163,7 +163,7 @@ fun CameraScreen(
                         kotlinx.coroutines.withTimeout(8000L) {
                             snapshotFlow { streaming }.first { it }
                             val applied = com.phantom.camera.core.CameraFraming.applyFront(
-                                camera, ContextCompat.getMainExecutor(context))
+                                context, camera, ContextCompat.getMainExecutor(context))
                             android.util.Log.i("CameraFraming", "Front zoom applied: $applied")
                         }
                         cameraBound = true

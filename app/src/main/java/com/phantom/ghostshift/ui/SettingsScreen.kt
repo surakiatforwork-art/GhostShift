@@ -177,6 +177,10 @@ fun SettingsScreen(
                     }
                 }
             }
+            SettingsGroupLabel("กล้อง")
+            MintCard {
+                com.phantom.camera.core.FrontZoomSlider()
+            }
             SettingsGroupLabel("เวลาและตารางงาน")
             MintCard {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
