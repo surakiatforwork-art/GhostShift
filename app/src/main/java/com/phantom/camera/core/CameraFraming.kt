@@ -6,9 +6,9 @@ import java.util.concurrent.Executor
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-/** A 75% linear field width relative to 1x, subject to the lens's zoom limits. */
+/** A roughly 74.07% linear field width relative to 1x, subject to the lens's zoom limits. */
 internal object CameraFraming {
-    const val FRONT_ZOOM = 4f / 3f
+    const val FRONT_ZOOM = 1.35f
     fun frontRatio(min: Float, max: Float): Float = FRONT_ZOOM.coerceIn(min, max)
 
     suspend fun applyFront(camera: Camera, executor: Executor): Float {
