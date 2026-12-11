@@ -103,7 +103,8 @@ private data class PhotoPair(val index: Int, val inPhoto: PhotoEntity?, val outP
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "system", onThemeModeChanged: (String) -> Unit = {}) {
+fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "system", onThemeModeChanged: (String) -> Unit = {},
+    incomingStoreLink:String?=null,onStoreLinkConsumed:(String)->Unit={}) {
     val state by viewModel.uiState.collectAsState()
     val progress by viewModel.exportProgress.collectAsState()
     val captureStatus by viewModel.captureQueueStatus.collectAsState()
@@ -587,6 +588,13 @@ fun MainScreen(viewModel: MainViewModel = viewModel(), themeMode: String = "syst
     val focusBlocked = clearingAll || reorderMode || confirmIn != null || reservePair || progress != null ||
         previewPhoto != null || showEditDialog || editChoicePair != null || deleteChoicePair != null ||
         confirmDeleteAll || confirmResetTimer || confirmDeletePendingPhoto != null || confirmDeletePendingPair != null || gateDialog
+    // Only the existing idle dashboard may accept an external reservation.
+    LaunchedEffect(incomingStoreLink,focusBlocked,committingOrder,state.isExportingNext) {
+        val raw=incomingStoreLink?:return@LaunchedEffect
+        if(focusBlocked||committingOrder||state.isExportingNext)return@LaunchedEffect
+        val request=com.phantom.ghostshift.integration.StoreContextLink.parse(raw)
+        if(request==null||viewModel.acceptStoreContext(request))onStoreLinkConsumed(raw)
+    }
     val addedReady = addedFocus?.photoId?.let { id -> pendingPairs.any { it.inPhoto?.id == id || it.outPhoto?.id == id } } == true
     // Locate is intentionally navigation only; it can never export or open confirmation.
     LaunchedEffect(requestedLocate, focusBlocked) {

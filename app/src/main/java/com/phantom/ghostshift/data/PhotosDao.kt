@@ -41,6 +41,31 @@ interface PhotosDao {
     @Query("SELECT * FROM photos WHERE id = :id")
     suspend fun getById(id: Long): PhotoEntity?
 
+    @Query("SELECT * FROM store_context_receipts WHERE requestKey = :key")
+    suspend fun storeReceipt(key:String):StoreContextReceipt?
+    @androidx.room.Insert
+    suspend fun insertStoreReceipt(receipt:StoreContextReceipt)
+    /** Same transaction for both empty slots and receipt. Never modify prior pairs. */
+    @androidx.room.Transaction
+    suspend fun reserveStorePair(request:com.phantom.ghostshift.integration.StoreContextLink.Request):Long? {
+        val receipt=storeReceipt(request.key)
+        if(receipt!=null){
+            require(receipt.account==request.account&&receipt.branchCode==request.branchCode){"Conflicting store request"}
+            return null
+        }
+        val index=(getAllSortedByIdxOnce().maxOfOrNull{it.idx}?:0)+1
+        val now=System.currentTimeMillis()
+        var firstId=0L
+        for(kind in com.phantom.ghostshift.domain.Kind.entries){
+            val id=upsert(PhotoEntity(tag=kind.name+"-"+index,kind=kind,idx=index,createdAt=now,
+                downloaded=false,downloadedAt=null,editedAt=null,filePath="",width=0,height=0,remark=request.remark))
+            check(id>0)
+            if(kind==com.phantom.ghostshift.domain.Kind.IN)firstId=id
+        }
+        check(firstId>0)
+        insertStoreReceipt(StoreContextReceipt(request.key,request.account,request.branchCode,firstId))
+        return firstId
+    }
     @Query("UPDATE photos SET remark = :remark WHERE idx = :index")
     suspend fun updatePairRemark(index: Int, remark: String?)
 }

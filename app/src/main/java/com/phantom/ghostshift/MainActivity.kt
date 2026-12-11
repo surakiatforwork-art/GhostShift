@@ -18,6 +18,17 @@ class MainActivity : ComponentActivity() {
     private var onSharedPhotosReceived: ((List<SharedPhotoInput>) -> Unit)? = null
     private var pendingSharedPhotos: List<SharedPhotoInput>? = null
     private var initialShareHandled = false
+    private val storeLinks=kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList())
+    private fun receiveStoreIntent(intent:Intent?):Boolean {
+        if(intent?.action!=Intent.ACTION_VIEW)return false
+        val raw=intent.dataString
+        if(raw!=null&&com.phantom.ghostshift.integration.StoreContextLink.parse(raw)!=null&&raw !in storeLinks.value){
+            if(storeLinks.value.size<32)storeLinks.value=storeLinks.value+raw
+            else android.widget.Toast.makeText(this,"กรุณาทำงานเดิมให้เสร็จก่อน",android.widget.Toast.LENGTH_SHORT).show()
+        }
+        setIntent(Intent())
+        return true
+    }
     // Registered only by the visible CameraScreen. Consume the matching UP
     // even if the photo has already closed the camera on DOWN.
     var cameraShutterAction: (() -> Unit)? = null
@@ -46,6 +57,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         initialShareHandled = savedInstanceState?.getBoolean(STATE_INITIAL_SHARE_HANDLED) ?: false
+        storeLinks.value=savedInstanceState?.getStringArrayList("pending_store_links").orEmpty()
+            .filter{com.phantom.ghostshift.integration.StoreContextLink.parse(it)!=null}.take(32)
+        if(savedInstanceState==null)receiveStoreIntent(intent)
         val appContainer = (application as GhostShiftApp).container
         
         setContent {
@@ -78,7 +92,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 com.phantom.ghostshift.ui.UpdateHost {
-                    com.phantom.ghostshift.ui.MainScreen(viewModel, themeMode = themeMode, onThemeModeChanged = { mode -> scope.launch { appContainer.userPreferences.setThemeMode(mode) } })
+                    val links by storeLinks.collectAsState()
+                    com.phantom.ghostshift.ui.MainScreen(viewModel,themeMode=themeMode,
+                        onThemeModeChanged={mode->scope.launch{appContainer.userPreferences.setThemeMode(mode)}},
+                        incomingStoreLink=links.firstOrNull(),onStoreLinkConsumed={raw->
+                            storeLinks.value=storeLinks.value.filterNot{it==raw}
+                        })
                 }
             }
         }
@@ -119,11 +138,12 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        receiveSharedIntent(intent)
+        if(!receiveStoreIntent(intent))receiveSharedIntent(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean(STATE_INITIAL_SHARE_HANDLED, initialShareHandled)
+        outState.putStringArrayList("pending_store_links",ArrayList(storeLinks.value))
         super.onSaveInstanceState(outState)
     }
 

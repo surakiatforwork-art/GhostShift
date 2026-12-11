@@ -70,6 +70,9 @@ class PhotoRepository(
         if (!referenced && !candidate.delete() && candidate.exists()) Log.w(TAG, "Photo cleanup failed")
     }
 
+    suspend fun reserveStorePair(request:com.phantom.ghostshift.integration.StoreContextLink.Request):Long? =
+        dao.reserveStorePair(request)
+
     suspend fun reservePair(remark: String): Long? {
         val index = (dao.getAllSortedByIdxOnce().maxOfOrNull { it.idx } ?: 0) + 1
         dao.upsertPair(Kind.entries.map { kind ->

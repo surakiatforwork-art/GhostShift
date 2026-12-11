@@ -421,6 +421,21 @@ class MainViewModel(
         }
     }
 
+    /** Called only from the idle main screen, serialized with existing photo work. */
+    suspend fun acceptStoreContext(request:com.phantom.ghostshift.integration.StoreContextLink.Request):Boolean {
+        return importMutex.withLock {
+            if(_clearingAll.value||isExportingNext.value)return@withLock false
+            try {
+                focusAdded(repo.reserveStorePair(request))
+            } catch(e:kotlinx.coroutines.CancellationException){throw e}
+            catch(e:Exception){
+                android.util.Log.w("GhostShift","Store context rejected",e)
+                _photoOperationError.tryEmit("เปิดงานสาขาไม่สำเร็จ กรุณาลองใหม่")
+            }
+            true
+        }
+    }
+
     fun reservePair(remark: String) {
         viewModelScope.launch { importMutex.withLock { focusAdded(repo.reservePair(remark)) } }
     }

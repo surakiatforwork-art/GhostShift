@@ -24,7 +24,7 @@ class CaptureMigrationTest {
             old.version = 2
         }
         val db = Room.databaseBuilder(ctx,AppDatabase::class.java,name)
-            .addMigrations(AppDatabase.MIGRATION_2_3).build()
+            .addMigrations(AppDatabase.MIGRATION_2_3,AppDatabase.MIGRATION_3_4).build()
         try {
             val p = requireNotNull(db.photosDao().getById(17))
             assertEquals("IN-1",p.tag); assertEquals("/existing.jpg",p.filePath)
